@@ -1,0 +1,286 @@
+package com.gestioninventariodemo2.cruddemo2.Services;
+
+import com.gestioninventariodemo2.cruddemo2.DTO.AperturaCajaRequestDTO;
+import com.gestioninventariodemo2.cruddemo2.DTO.CajaResponseDTO;
+import com.gestioninventariodemo2.cruddemo2.DTO.CierreCajaRequestDTO;
+import com.gestioninventariodemo2.cruddemo2.DTO.CajaDetalleDTO;
+import com.gestioninventariodemo2.cruddemo2.DTO.DesgloseCobroDTO;
+import com.gestioninventariodemo2.cruddemo2.DTO.HistorialSesionDTO;
+import com.gestioninventariodemo2.cruddemo2.Model.SesionCaja;
+import com.gestioninventariodemo2.cruddemo2.Model.Usuario;
+import com.gestioninventariodemo2.cruddemo2.Repository.SesionCajaRepository;
+import com.gestioninventariodemo2.cruddemo2.Repository.UsuarioRepository;
+import com.gestioninventariodemo2.cruddemo2.Repository.VentaRepository;
+import com.gestioninventariodemo2.cruddemo2.Repository.CompraRepository;
+import com.gestioninventariodemo2.cruddemo2.Repository.CobroRepository;
+import com.gestioninventariodemo2.cruddemo2.Repository.PagoRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+@Service
+@RequiredArgsConstructor
+public class CajaService {
+
+    private final SesionCajaRepository sesionCajaRepository;
+    private final UsuarioRepository usuarioRepository;
+    private final VentaRepository ventaRepository;
+    private final CompraRepository compraRepository;
+    private final CobroRepository cobroRepository;
+    private final PagoRepository pagoRepository;
+
+    /**
+     * Verifica estadísticamente si el usuario actual tiene una caja ABIERTA
+     */
+    public boolean verificarCajaActiva(Long idUsuario) {
+        return sesionCajaRepository.findByUsuarioIdUsuarioAndEstado(idUsuario, "ABIERTA").isPresent();
+    }
+
+    /**
+     * Devuelve el monto final de la última caja cerrada globalmente para usarlo de
+     * referencia.
+     */
+    public Double obtenerSaldoUltimoCierre() {
+        return sesionCajaRepository.findFirstByEstadoOrderByFechaCierreDesc("CERRADA")
+                .map(sesion -> {
+                    if (sesion.getFondoProximaApertura() != null) {
+                        return sesion.getFondoProximaApertura();
+                    }
+                    return sesion.getMontoFinalReal() != null ? sesion.getMontoFinalReal() : 0.0;
+                })
+                .orElse(0.0);
+    }
+
+    /**
+     * Ejecuta la apertura de una nueva sesión de caja.
+     */
+    public CajaResponseDTO abrirCaja(AperturaCajaRequestDTO request) {
+        // 1. Verificación de Seguridad
+        if (verificarCajaActiva(request.getIdUsuario())) {
+            throw new RuntimeException("El usuario ya tiene una sesión de caja abierta.");
+        }
+
+        Usuario usuario = usuarioRepository.findById(request.getIdUsuario())
+                .orElseThrow(() -> new RuntimeException("Usuario no encontrado con ID: " + request.getIdUsuario()));
+
+        // 2. Traer Saldo Anterior
+        Double saldoAnteriorRef = obtenerSaldoUltimoCierre();
+
+        // 3. Evaluar Diferencias de Auditoría
+        boolean diferencia = !saldoAnteriorRef.equals(request.getMontoInicialReal());
+
+        // 4. Instanciar y Guardar
+        SesionCaja nuevaSesion = SesionCaja.builder()
+                .usuario(usuario)
+                .fechaApertura(LocalDateTime.now())
+                .saldoAnterior(saldoAnteriorRef)
+                .montoInicialReal(request.getMontoInicialReal())
+                .diferenciaApertura(diferencia)
+                .observacionesApertura(request.getObservacionesApertura())
+                .estado("ABIERTA")
+                // Inicializamos los otros aunque sean null (se llenan en el cierre)
+                .montoFinalReal(null)
+                .fechaCierre(null)
+                .build();
+
+        SesionCaja guardada = sesionCajaRepository.save(nuevaSesion);
+        return mapToDTO(guardada);
+    }
+
+    public CajaDetalleDTO obtenerResumenCaja(Long idUsuario) {
+        SesionCaja sesion = sesionCajaRepository.findByUsuarioIdUsuarioAndEstado(idUsuario, "ABIERTA")
+                .orElseThrow(() -> new RuntimeException("No hay una caja abierta para este usuario."));
+
+        LocalDateTime inicio = sesion.getFechaApertura();
+        LocalDateTime fin = LocalDateTime.now();
+
+        Double totalVentas = ventaRepository.sumTotalVentasEnRango(inicio, fin);
+        if (totalVentas == null)
+            totalVentas = 0.0;
+
+        Long cantidadVentas = ventaRepository.countVentasEnRango(inicio, fin);
+        if (cantidadVentas == null)
+            cantidadVentas = 0L;
+
+        Double totalCompras = compraRepository.sumTotalComprasEnRango(inicio, fin);
+        if (totalCompras == null)
+            totalCompras = 0.0;
+
+        // Desglose por Método de Pago (Cobros -> Ingresos por Ventas)
+        List<Object[]> resultadosCobros = cobroRepository.obtenerTotalPorMetodoPagoEntreFechas(inicio, fin);
+        List<DesgloseCobroDTO> desglose = new ArrayList<>();
+
+        Double calcEfectivo = 0.0;
+        Double calcTarjeta = 0.0;
+        Double calcTransferencia = 0.0;
+
+        for (Object[] row : resultadosCobros) {
+            String metodo = (String) row[0];
+            Double sumImporte = 0.0;
+            if (row[1] instanceof BigDecimal) {
+                sumImporte = ((BigDecimal) row[1]).doubleValue();
+            } else if (row[1] instanceof Double) {
+                sumImporte = (Double) row[1];
+            }
+            Long countOp = ((Number) row[2]).longValue();
+
+            desglose.add(DesgloseCobroDTO.builder()
+                    .metodoPago(metodo)
+                    .cantidadOperaciones(countOp)
+                    .totalIngresado(sumImporte)
+                    .build());
+
+            if (metodo != null) {
+                String m = metodo.toLowerCase();
+                if (m.contains("efectivo") && !m.contains("aporte externo")) {
+                    calcEfectivo += sumImporte;
+                } else if (m.contains("tarjeta")) {
+                    calcTarjeta += sumImporte;
+                } else if (m.contains("transferencia") || m.contains("mp") || m.contains("mercado")) {
+                    calcTransferencia += sumImporte;
+                }
+            }
+        }
+
+        // Obtener Total por tipo de Pago de Compras
+        List<Object[]> resultadosPagos = pagoRepository.obtenerTotalPorMetodoPagoEntreFechas(inicio, fin);
+        Double calcEfectivoCajaPagos = 0.0;
+        for (Object[] row : resultadosPagos) {
+            String metodo = (String) row[0];
+            Double sumImporte = 0.0;
+            if (row[1] instanceof BigDecimal) {
+                sumImporte = ((BigDecimal) row[1]).doubleValue();
+            } else if (row[1] instanceof Double) {
+                sumImporte = (Double) row[1];
+            }
+
+            if (metodo != null) {
+                String m = metodo.toLowerCase();
+                // Solo sustrae de caja si se pago con "efectivo (caja)" o el "efectivo" viejo.
+                if (m.contains("efectivo") && !m.contains("aporte externo")) {
+                    calcEfectivoCajaPagos += sumImporte;
+                }
+            }
+        }
+
+        // Saldo esperado en caja = Monto inicial + Ventas cobradas por Efectivo - Compras pagadas por Efectivo
+        Double saldoEsperado = sesion.getMontoInicialReal() + calcEfectivo - calcEfectivoCajaPagos;
+
+        return CajaDetalleDTO.builder()
+                .idSesion(sesion.getIdSesion())
+                .montoInicial(sesion.getMontoInicialReal())
+                .totalVentas(totalVentas)
+                .totalCompras(totalCompras)
+                .saldoEsperado(saldoEsperado)
+                .fechaApertura(sesion.getFechaApertura())
+                .cantidadVentas(cantidadVentas)
+                .totalEfectivo(calcEfectivo)
+                .totalTarjeta(calcTarjeta)
+                .totalTransferencia(calcTransferencia)
+                .desgloseCobros(desglose)
+                .build();
+    }
+
+    public CajaResponseDTO cerrarCaja(CierreCajaRequestDTO request) {
+        SesionCaja sesion = sesionCajaRepository.findByUsuarioIdUsuarioAndEstado(request.getIdUsuario(), "ABIERTA")
+                .orElseThrow(() -> new RuntimeException("No hay una caja abierta para este usuario."));
+
+        sesion.setEstado("CERRADA");
+        sesion.setFechaCierre(LocalDateTime.now());
+        sesion.setMontoFinalReal(request.getMontoFinalReal());
+        sesion.setObservacionesCierre(request.getObservacionesCierre());
+        sesion.setFondoProximaApertura(request.getFondoProximaApertura());
+
+        SesionCaja guardada = sesionCajaRepository.save(sesion);
+        return mapToDTO(guardada);
+    }
+
+    private CajaResponseDTO mapToDTO(SesionCaja caja) {
+        return CajaResponseDTO.builder()
+                .idSesion(caja.getIdSesion())
+                .idUsuario(caja.getUsuario().getIdUsuario())
+                .nombreUsuario(caja.getUsuario().getNombre() + " " + caja.getUsuario().getApellido())
+                .rolUsuario(caja.getUsuario().getRol().getDescripcion())
+                .fechaApertura(caja.getFechaApertura())
+                .fechaCierre(caja.getFechaCierre())
+                .saldoAnterior(caja.getSaldoAnterior())
+                .montoInicialReal(caja.getMontoInicialReal())
+                .montoFinalReal(caja.getMontoFinalReal())
+                .diferenciaApertura(caja.getDiferenciaApertura())
+                .observacionesApertura(caja.getObservacionesApertura())
+                .observacionesCierre(caja.getObservacionesCierre())
+                .estado(caja.getEstado())
+                .build();
+    }
+
+    @Transactional(readOnly = true)
+    public List<Map<String, Object>> obtenerOperadores() {
+        return sesionCajaRepository.findDistinctOperadores().stream()
+                .sorted((a, b) -> a.getNombre().compareToIgnoreCase(b.getNombre()))
+                .map(u -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", u.getIdUsuario());
+                    m.put("nombre", u.getNombre() + " " + u.getApellido());
+                    return m;
+                })
+                .collect(Collectors.toList());
+    }
+
+    @Transactional(readOnly = true)
+    public org.springframework.data.domain.Page<HistorialSesionDTO> obtenerHistorialSesiones(
+            LocalDateTime fechaDesde, LocalDateTime fechaHasta,
+            String estado, Long operadorId, boolean soloDiferencias, String busqueda,
+            org.springframework.data.domain.Pageable pageable) {
+        String busquedaParam = (busqueda != null && !busqueda.isBlank())
+                ? "%" + busqueda.toLowerCase() + "%"
+                : null;
+        String estadoParam = (estado != null && !estado.isBlank()) ? estado : null;
+        org.springframework.data.domain.Page<SesionCaja> sesiones = soloDiferencias
+                ? sesionCajaRepository.findFilteredConDiferencias(fechaDesde, fechaHasta, estadoParam, operadorId, busquedaParam, pageable)
+                : sesionCajaRepository.findFiltered(fechaDesde, fechaHasta, estadoParam, operadorId, busquedaParam, pageable);
+
+        return sesiones.map(sesion -> {
+            String operador = sesion.getUsuario().getNombre() + " " + sesion.getUsuario().getApellido();
+
+            // Calcular duración
+            String duracion = "-";
+            if (sesion.getFechaApertura() != null && sesion.getFechaCierre() != null) {
+                java.time.Duration dur = java.time.Duration.between(sesion.getFechaApertura(),
+                        sesion.getFechaCierre());
+                long horas = dur.toHours();
+                long minutos = dur.toMinutesPart();
+                duracion = horas + "h " + minutos + "m";
+            }
+
+            // Calcular diferencia (solo si la sesión está cerrada y tiene monto final)
+            Double diferencia = null;
+            if ("CERRADA".equals(sesion.getEstado()) && sesion.getMontoFinalReal() != null) {
+                // Diferencia = montoFinalReal - montoInicial
+                // (simplificado: comparamos efectivo real vs lo que inició)
+                diferencia = sesion.getMontoFinalReal() - sesion.getMontoInicialReal();
+            }
+
+            return HistorialSesionDTO.builder()
+                    .idSesion(sesion.getIdSesion())
+                    .operador(operador)
+                    .fechaApertura(sesion.getFechaApertura())
+                    .fechaCierre(sesion.getFechaCierre())
+                    .montoInicial(sesion.getMontoInicialReal())
+                    .montoFinalReal(sesion.getMontoFinalReal())
+                    .estado(sesion.getEstado())
+                    .duracion(duracion)
+                    .diferencia(diferencia)
+                    .observacionesApertura(sesion.getObservacionesApertura())
+                    .observacionesCierre(sesion.getObservacionesCierre())
+                    .build();
+        });
+    }
+}
